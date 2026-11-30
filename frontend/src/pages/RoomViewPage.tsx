@@ -71,8 +71,11 @@ export const RoomViewPage: React.FC = () => {
       setRoom(data);
       setError(null);
     } catch (err: any) {
-      if (isInitial) {
+      if (isInitial || err?.response?.status === 404) {
         setError(extractErrorMessage(err, 'Не вдалося завантажити кімнату'));
+        if (err?.response?.status === 404) {
+          setRoom(null);
+        }
       }
     } finally {
       if (isInitial) setIsLoading(false);

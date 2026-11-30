@@ -72,4 +72,25 @@ describe('PomodoroPage', () => {
     await user.click(screen.getByRole('button', { name: '45 хв' }));
     expect(screen.getByText('45:00')).toBeInTheDocument();
   });
+
+  it('preserves remaining time when pausing and displays Resume button', async () => {
+    const user = userEvent.setup();
+    vi.mocked(pomodoroApi.start).mockResolvedValue({
+      sessionId: 'sess-pause',
+      type: 'INDIVIDUAL',
+      durationMinutes: 25,
+      breakDurationMinutes: 5,
+      startTime: new Date(Date.now() - 10_000).toISOString(),
+      status: 'IN_PROGRESS',
+    });
+
+    render(<PomodoroPage />);
+    await user.click(screen.getByRole('button', { name: /Старт/i }));
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /Пауза/i })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /Пауза/i }));
+
+    expect(screen.getByRole('button', { name: /Продовжити/i })).toBeInTheDocument();
+    expect(screen.queryByText('25:00')).not.toBeInTheDocument();
+  });
 });
