@@ -66,22 +66,44 @@ function saveLocalRooms(rooms: RoomDetails[]) {
   localStorage.setItem(LOCAL_ROOMS_KEY, JSON.stringify(rooms));
 }
 
+function upsertLocalRoom(room: RoomDetails) {
+  const all = getLocalRooms().filter((r) => r.id !== room.id);
+  all.unshift(room);
+  saveLocalRooms(all);
+}
+
+function removeLocalRoom(id: string) {
+  const filtered = getLocalRooms().filter((r) => r.id !== id);
+  saveLocalRooms(filtered);
+}
+
 export const roomsApi = {
   async getRoomsList(): Promise<RoomDetails[]> {
-    try {
-      const response = await apiClient.get<RoomDetails[]>('/rooms');
-      return response.data;
-    } catch (err: any) {
-      if (err?.response?.status === 404 || !err.response) {
-        return getLocalRooms();
+    const cached = getLocalRooms();
+    const refreshed: RoomDetails[] = [];
+    for (const r of cached) {
+      try {
+        const res = await apiClient.get<RoomDetails>(`/rooms/${r.id}`);
+        refreshed.push(res.data);
+      } catch (err: any) {
+        if (err?.response?.status === 404) {
+          // Room no longer exists on backend or is a demo-only cache item
+          if (r.id.startsWith('room-demo-')) {
+            refreshed.push(r);
+          }
+        } else if (!err.response) {
+          refreshed.push(r);
+        }
       }
-      throw err;
     }
+    saveLocalRooms(refreshed);
+    return refreshed;
   },
 
   async createRoom(data: RoomCreateRequest): Promise<RoomDetails> {
     try {
       const response = await apiClient.post<RoomDetails>('/rooms', data);
+      upsertLocalRoom(response.data);
       return response.data;
     } catch (err: any) {
       if (err?.response?.status === 404 || !err.response) {
@@ -106,9 +128,7 @@ export const roomsApi = {
             },
           ],
         };
-        const all = getLocalRooms();
-        all.unshift(newRoom);
-        saveLocalRooms(all);
+        upsertLocalRoom(newRoom);
         return newRoom;
       }
       throw err;
@@ -118,6 +138,7 @@ export const roomsApi = {
   async joinRoom(data: RoomJoinRequest): Promise<RoomDetails> {
     try {
       const response = await apiClient.post<RoomDetails>('/rooms/join', data);
+      upsertLocalRoom(response.data);
       return response.data;
     } catch (err: any) {
       if (err?.response?.status === 404 || !err.response) {
@@ -233,6 +254,7 @@ export const roomsApi = {
   async leaveRoom(id: string): Promise<void> {
     try {
       await apiClient.post(`/rooms/${id}/leave`);
+      removeLocalRoom(id);
     } catch (err: any) {
       if (err?.response?.status === 404 || !err.response) {
         const user = getCurrentUser();

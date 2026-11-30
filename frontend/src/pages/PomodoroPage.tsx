@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BellOff,
   Clock,
@@ -13,6 +13,7 @@ import {
   StopCircle,
   Volume2,
 } from 'lucide-react';
+import { extractErrorMessage } from '../api/client';
 import { pomodoroApi } from '../api/pomodoro.api';
 import { tasksApi } from '../api/tasks.api';
 import { Alert } from '../components/common/Alert';
@@ -31,31 +32,117 @@ export const PomodoroPage: React.FC = () => {
   // Timer State
   const [mode, setMode] = useState<'FOCUS' | 'BREAK'>('FOCUS');
   const [isRunning, setIsRunning] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(25 * 60);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 
   // Feedback & Tasks
   const [completionMessage, setCompletionMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
 
   const targetEndTimeRef = useRef<number | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const modeRef = useRef<'FOCUS' | 'BREAK'>('FOCUS');
+  const soundEnabledRef = useRef<boolean>(true);
+  const pomodoroMinutesRef = useRef<number>(25);
+  const breakMinutesRef = useRef<number>(5);
 
-  // Load tasks for linking focus session
   useEffect(() => {
-    tasksApi.getTasks().then((list) => {
-      setTasks(list.filter((t) => t.status !== 'DONE'));
-    }).catch(() => {});
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    pomodoroMinutesRef.current = pomodoroMinutes;
+  }, [pomodoroMinutes]);
+
+  useEffect(() => {
+    breakMinutesRef.current = breakMinutes;
+  }, [breakMinutes]);
+
+  // Load tasks for linking focus session & restore active session if any
+  useEffect(() => {
+    tasksApi
+      .getTasks()
+      .then((list) => {
+        setTasks(list.filter((t) => t.status !== 'DONE'));
+      })
+      .catch(() => {});
+
+    try {
+      const savedRaw = localStorage.getItem('edo_active_pomodoro_session');
+      if (savedRaw) {
+        const saved = JSON.parse(savedRaw);
+        if (saved?.sessionId && saved?.startTime && saved?.durationMinutes) {
+          const endTimeMs = Date.parse(saved.startTime) + saved.durationMinutes * 60 * 1000;
+          const remaining = Math.ceil((endTimeMs - Date.now()) / 1000);
+          if (remaining > 0) {
+            setActiveSessionId(saved.sessionId);
+            activeSessionIdRef.current = saved.sessionId;
+            setPomodoroMinutes(saved.durationMinutes);
+            setBreakMinutes(saved.breakDurationMinutes || 5);
+            setSecondsLeft(remaining);
+            targetEndTimeRef.current = endTimeMs + 500;
+            setIsRunning(true);
+          } else {
+            localStorage.removeItem('edo_active_pomodoro_session');
+          }
+        }
+      }
+    } catch {
+      // ignore invalid cache
+    }
   }, []);
 
-  // Sync initial secondsLeft with pomodoroMinutes
-  useEffect(() => {
-    if (!isRunning) {
-      setSecondsLeft(mode === 'FOCUS' ? pomodoroMinutes * 60 : breakMinutes * 60);
-    }
-  }, [pomodoroMinutes, breakMinutes, mode, isRunning]);
+  // Handle session auto-completion (FR-19 & FR-21)
+  const handleSessionComplete = useCallback(async () => {
+    setIsRunning(false);
+    targetEndTimeRef.current = null;
 
-  // Main Timer Countdown Engine (Fixes Issue 1!)
+    if (soundEnabledRef.current) {
+      sound.playCompleteChime();
+    }
+
+    if (modeRef.current === 'FOCUS') {
+      const minutesEarned = pomodoroMinutesRef.current;
+      const currentSessionId = activeSessionIdRef.current;
+
+      if (currentSessionId) {
+        try {
+          await pomodoroApi.complete(currentSessionId);
+        } catch (err: unknown) {
+          setErrorMessage(
+            extractErrorMessage(err, 'Не вдалося зафіксувати завершення сесії на сервері')
+          );
+        }
+      }
+
+      setActiveSessionId(null);
+      activeSessionIdRef.current = null;
+      setCompletionMessage(
+        `Чудова робота! Ви завершили фокус-сесію тривалістю ${minutesEarned} хв. Час відпочити!`
+      );
+
+      // Automatically switch to break mode (FR-21)
+      setMode('BREAK');
+      setSecondsLeft(breakMinutesRef.current * 60);
+    } else {
+      setCompletionMessage('Перерва закінчилася! Готові до нового продуктивного фокусу?');
+      setMode('FOCUS');
+      setSecondsLeft(pomodoroMinutesRef.current * 60);
+    }
+  }, []);
+
+  // Main Timer Countdown Engine
   useEffect(() => {
     let intervalId: number | undefined;
 
@@ -65,12 +152,13 @@ export const PomodoroPage: React.FC = () => {
       }
 
       intervalId = window.setInterval(() => {
-        const remaining = Math.max(0, Math.ceil((targetEndTimeRef.current! - Date.now()) / 1000));
+        if (!targetEndTimeRef.current) return;
+        const remaining = Math.max(0, Math.ceil((targetEndTimeRef.current - Date.now()) / 1000));
         setSecondsLeft(remaining);
 
         if (remaining <= 0) {
           window.clearInterval(intervalId);
-          handleSessionComplete();
+          void handleSessionComplete();
         }
       }, 250);
     } else {
@@ -80,78 +168,78 @@ export const PomodoroPage: React.FC = () => {
     return () => {
       if (intervalId) window.clearInterval(intervalId);
     };
-  }, [isRunning]);
-
-  // Handle session auto-completion (FR-19 & FR-21)
-  const handleSessionComplete = async () => {
-    setIsRunning(false);
-    targetEndTimeRef.current = null;
-
-    if (soundEnabled) {
-      sound.playCompleteChime();
-    }
-
-    if (mode === 'FOCUS') {
-      const minutesEarned = pomodoroMinutes;
-      if (activeSessionId) {
-        try {
-          await pomodoroApi.complete(activeSessionId);
-        } catch (e) {
-          console.warn('Could not report complete to backend:', e);
-        }
-      }
-      setActiveSessionId(null);
-      setCompletionMessage(`Чудова робота! Ви завершили фокус-сесію тривалістю ${minutesEarned} хв. Час відпочити!`);
-
-      // Automatically switch to break mode (FR-21)
-      setMode('BREAK');
-      setSecondsLeft(breakMinutes * 60);
-    } else {
-      setCompletionMessage('Перерва закінчилася! Готові до нового продуктивного фокусу?');
-      setMode('FOCUS');
-      setSecondsLeft(pomodoroMinutes * 60);
-    }
-  };
+  }, [isRunning, handleSessionComplete]);
 
   // Start or Resume Timer (FR-17)
   const handleStart = async () => {
+    if (isSubmitting) return;
     setCompletionMessage(null);
+    setErrorMessage(null);
+
     if (!isRunning && mode === 'FOCUS' && !activeSessionId) {
       try {
+        setIsSubmitting(true);
         const session = await pomodoroApi.start({
           durationMinutes: pomodoroMinutes,
           breakDurationMinutes: breakMinutes,
         });
         setActiveSessionId(session.sessionId);
-      } catch (e) {
-        console.warn('Could not start session on backend:', e);
+        activeSessionIdRef.current = session.sessionId;
+
+        const serverStartMs = Date.parse(session.startTime);
+        const endMs = Number.isFinite(serverStartMs)
+          ? serverStartMs + session.durationMinutes * 60 * 1000 + 500
+          : Date.now() + secondsLeft * 1000;
+        targetEndTimeRef.current = endMs;
+        setSecondsLeft(Math.max(1, Math.ceil((endMs - Date.now()) / 1000)));
+        setIsRunning(true);
+      } catch (err: unknown) {
+        setErrorMessage(extractErrorMessage(err, 'Не вдалося запустити фокус-сесію'));
+      } finally {
+        setIsSubmitting(false);
       }
+      return;
     }
+
+    // Resume from pause or start BREAK timer
     targetEndTimeRef.current = Date.now() + secondsLeft * 1000;
     setIsRunning(true);
   };
 
-  // Pause Timer
+  // Pause Timer (preserves remaining secondsLeft!)
   const handlePause = () => {
+    if (targetEndTimeRef.current) {
+      const remaining = Math.max(0, Math.ceil((targetEndTimeRef.current - Date.now()) / 1000));
+      setSecondsLeft(remaining);
+    }
     setIsRunning(false);
     targetEndTimeRef.current = null;
   };
 
   // Early cancellation / Stop (FR-20)
   const handleCancel = async () => {
-    if (!window.confirm('Ви дійсно бажаєте достроково завершити сесію? Зароблений час не буде зараховано.')) {
+    if (
+      !window.confirm(
+        'Ви дійсно бажаєте достроково завершити сесію? Зароблений час не буде зараховано.'
+      )
+    ) {
       return;
     }
     setIsRunning(false);
     targetEndTimeRef.current = null;
+    setErrorMessage(null);
 
     if (activeSessionId) {
       try {
+        setIsSubmitting(true);
         await pomodoroApi.cancel(activeSessionId);
-      } catch (e) {
-        console.warn('Could not cancel on backend:', e);
+      } catch (err: unknown) {
+        setErrorMessage(extractErrorMessage(err, 'Не вдалося скасувати сесію на сервері'));
+      } finally {
+        setIsSubmitting(false);
       }
       setActiveSessionId(null);
+      activeSessionIdRef.current = null;
     }
 
     setSecondsLeft(mode === 'FOCUS' ? pomodoroMinutes * 60 : breakMinutes * 60);
@@ -159,32 +247,47 @@ export const PomodoroPage: React.FC = () => {
   };
 
   // Reset Timer
-  const handleReset = () => {
+  const handleReset = async () => {
+    if (activeSessionId) {
+      await handleCancel();
+      return;
+    }
     setIsRunning(false);
     targetEndTimeRef.current = null;
-    setActiveSessionId(null);
+    setErrorMessage(null);
     setSecondsLeft(mode === 'FOCUS' ? pomodoroMinutes * 60 : breakMinutes * 60);
   };
 
   // Switch between Focus and Break modes
   const switchMode = (newMode: 'FOCUS' | 'BREAK') => {
-    if (isRunning) {
-      if (!window.confirm('Таймер запущено. Змінити режим і скинути прогрес?')) return;
+    if (isRunning || activeSessionId) {
+      if (!window.confirm('Сесію ще не завершено. Змінити режим і скинути прогрес?')) return;
+      if (activeSessionId) {
+        void pomodoroApi.cancel(activeSessionId).catch(() => {});
+        setActiveSessionId(null);
+        activeSessionIdRef.current = null;
+      }
     }
     setIsRunning(false);
     targetEndTimeRef.current = null;
     setMode(newMode);
     setSecondsLeft(newMode === 'FOCUS' ? pomodoroMinutes * 60 : breakMinutes * 60);
     setCompletionMessage(null);
+    setErrorMessage(null);
   };
 
   // Visual calculation
   const totalSeconds = (mode === 'FOCUS' ? pomodoroMinutes : breakMinutes) * 60;
-  const progressPercent = Math.min(100, Math.max(0, ((totalSeconds - secondsLeft) / totalSeconds) * 100));
+  const progressPercent = Math.min(
+    100,
+    Math.max(0, ((totalSeconds - secondsLeft) / totalSeconds) * 100)
+  );
 
   const minutesDisplay = Math.floor(secondsLeft / 60);
   const secondsDisplay = secondsLeft % 60;
-  const formattedTime = `${String(minutesDisplay).padStart(2, '0')}:${String(secondsDisplay).padStart(2, '0')}`;
+  const formattedTime = `${String(minutesDisplay).padStart(2, '0')}:${String(
+    secondsDisplay
+  ).padStart(2, '0')}`;
 
   return (
     <div className="max-w-3xl mx-auto space-y-8 py-4">
@@ -199,6 +302,10 @@ export const PomodoroPage: React.FC = () => {
           Техніка чергування глибокої концентрації та відновлювальних перерв
         </p>
       </div>
+
+      {errorMessage && (
+        <Alert type="error" message={errorMessage} onClose={() => setErrorMessage(null)} />
+      )}
 
       {completionMessage && (
         <Alert
@@ -252,77 +359,75 @@ export const PomodoroPage: React.FC = () => {
 
             <button
               onClick={() => setIsSettingsOpen(true)}
-              className="p-2 rounded-xl border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition-colors cursor-pointer"
-              title="Налаштування тривалості"
+              disabled={isRunning || !!activeSessionId}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
+              title="Налаштування тривалості (FR-16)"
             >
               <Settings className="w-4 h-4" />
+              Налаштувати
             </button>
           </div>
         </div>
 
-        {/* Selected Task Focus Banner */}
-        <div className="max-w-md mx-auto">
-          {tasks.length > 0 && (
-            <div className="flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5">
+        {/* Linked Task Selector */}
+        {tasks.length > 0 && mode === 'FOCUS' && (
+          <div className="max-w-sm mx-auto">
+            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-2xl px-3.5 py-2">
               <ListTodo className="w-4 h-4 text-indigo-600 shrink-0" />
-              <span className="font-semibold text-slate-500">Завдання:</span>
               <select
                 value={selectedTaskId}
                 onChange={(e) => setSelectedTaskId(e.target.value)}
-                className="bg-transparent text-xs font-bold text-slate-800 focus:outline-none flex-1 truncate cursor-pointer"
+                disabled={isRunning}
+                className="w-full bg-transparent text-xs font-semibold text-slate-700 focus:outline-none cursor-pointer"
               >
-                <option value="">(Оберіть завдання для фокусу)</option>
+                <option value="">Без привʼязки до завдання</option>
                 {tasks.map((t) => (
                   <option key={t.id} value={t.id}>
-                    {t.title}
+                    Фокус: {t.title}
                   </option>
                 ))}
               </select>
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
-        {/* Circular SVG Timer with Live Numbers */}
+        {/* Circular SVG Progress Ring + Digital Clock */}
         <div className="relative w-64 h-64 sm:w-72 sm:h-72 mx-auto flex items-center justify-center">
           <svg className="w-full h-full transform -rotate-90" viewBox="0 0 100 100">
-            {/* Background circle */}
             <circle
               cx="50"
               cy="50"
-              r="44"
+              r="45"
+              fill="none"
               stroke="currentColor"
-              strokeWidth="6"
-              className={mode === 'FOCUS' ? 'text-indigo-100' : 'text-emerald-100'}
-              fill="transparent"
+              strokeWidth="4"
+              className="text-slate-100"
             />
-            {/* Animated progress circle */}
             <circle
               cx="50"
               cy="50"
-              r="44"
+              r="45"
+              fill="none"
               stroke="currentColor"
-              strokeWidth="6"
-              strokeDasharray={276.46}
-              strokeDashoffset={276.46 - (276.46 * progressPercent) / 100}
+              strokeWidth="4.5"
               strokeLinecap="round"
+              strokeDasharray="282.7"
+              strokeDashoffset={282.7 - (282.7 * progressPercent) / 100}
               className={`transition-all duration-300 ${
                 mode === 'FOCUS' ? 'text-indigo-600' : 'text-emerald-500'
               }`}
-              fill="transparent"
             />
           </svg>
 
-          {/* Time digits in center */}
+          {/* Digital Countdown Display */}
           <div className="absolute inset-0 flex flex-col items-center justify-center">
-            <span className="text-5xl sm:text-6xl font-black tracking-tight text-slate-900 font-mono select-none">
+            <span className="text-6xl sm:text-7xl font-black text-slate-900 tracking-tighter tabular-nums select-none">
               {formattedTime}
             </span>
             <div className="flex items-center gap-1.5 mt-2">
               <span
                 className={`w-2 h-2 rounded-full ${
-                  isRunning
-                    ? 'bg-emerald-500 animate-pulse'
-                    : 'bg-slate-400'
+                  isRunning ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
                 }`}
               />
               <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">
@@ -330,19 +435,22 @@ export const PomodoroPage: React.FC = () => {
                   ? mode === 'FOCUS'
                     ? 'Фокусування...'
                     : 'Перерва...'
-                  : 'На паузі'}
+                  : secondsLeft < totalSeconds
+                  ? 'На паузі'
+                  : 'Готовий'}
               </span>
             </div>
           </div>
         </div>
 
         {/* Timer Control Buttons */}
-        <div className="flex items-center justify-center gap-4 pt-2">
+        <div className="flex items-center justify-center gap-4 pt-2 flex-wrap">
           {!isRunning ? (
             <Button
               size="lg"
               variant="primary"
               onClick={handleStart}
+              isLoading={isSubmitting}
               className="w-44 shadow-lg shadow-indigo-200"
             >
               <Play className="w-5 h-5 mr-2" />
@@ -360,11 +468,12 @@ export const PomodoroPage: React.FC = () => {
             </Button>
           )}
 
-          {isRunning && mode === 'FOCUS' && (
+          {(isRunning || activeSessionId) && mode === 'FOCUS' && (
             <Button
               size="lg"
               variant="danger"
               onClick={handleCancel}
+              isLoading={isSubmitting}
               title="Достроково завершити сесію (FR-20)"
             >
               <StopCircle className="w-5 h-5 mr-1" />
@@ -395,11 +504,11 @@ export const PomodoroPage: React.FC = () => {
             <button
               key={mins}
               onClick={() => {
-                if (isRunning) return;
+                if (isRunning || activeSessionId) return;
                 setPomodoroMinutes(mins);
                 if (mode === 'FOCUS') setSecondsLeft(mins * 60);
               }}
-              disabled={isRunning}
+              disabled={isRunning || !!activeSessionId}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                 pomodoroMinutes === mins
                   ? 'bg-indigo-50 border border-indigo-300 text-indigo-700'
@@ -416,12 +525,12 @@ export const PomodoroPage: React.FC = () => {
       <Modal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
-        title="Налаштування Pomodoro (FR-16)"
+        title="Налаштування таймера Pomodoro"
       >
         <div className="space-y-5">
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1.5 uppercase tracking-wider">
-              Тривалість фокусу (від 1 до 120 хвилин)
+              Тривалість фокусу (1 - 120 хв)
             </label>
             <input
               type="number"
@@ -429,9 +538,9 @@ export const PomodoroPage: React.FC = () => {
               max={120}
               value={pomodoroMinutes}
               onChange={(e) => {
-                const val = Math.max(1, Math.min(120, Number(e.target.value) || 1));
+                const val = Math.max(1, Math.min(120, Number(e.target.value) || 25));
                 setPomodoroMinutes(val);
-                if (!isRunning && mode === 'FOCUS') setSecondsLeft(val * 60);
+                if (mode === 'FOCUS' && !isRunning) setSecondsLeft(val * 60);
               }}
               className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
@@ -439,7 +548,7 @@ export const PomodoroPage: React.FC = () => {
 
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1.5 uppercase tracking-wider">
-              Тривалість перерви (від 1 до 60 хвилин)
+              Тривалість перерви (1 - 60 хв)
             </label>
             <input
               type="number"
@@ -447,27 +556,17 @@ export const PomodoroPage: React.FC = () => {
               max={60}
               value={breakMinutes}
               onChange={(e) => {
-                const val = Math.max(1, Math.min(60, Number(e.target.value) || 1));
+                const val = Math.max(1, Math.min(60, Number(e.target.value) || 5));
                 setBreakMinutes(val);
-                if (!isRunning && mode === 'BREAK') setSecondsLeft(val * 60);
+                if (mode === 'BREAK' && !isRunning) setSecondsLeft(val * 60);
               }}
-              className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
             />
           </div>
 
-          <div className="flex items-center justify-between pt-2">
-            <span className="text-sm font-semibold text-slate-700">Звуковий сигнал після завершення:</span>
-            <input
-              type="checkbox"
-              checked={soundEnabled}
-              onChange={(e) => setSoundEnabled(e.target.checked)}
-              className="w-5 h-5 text-indigo-600 rounded-md focus:ring-indigo-500 cursor-pointer"
-            />
-          </div>
-
-          <div className="flex justify-end pt-4 border-t border-slate-100">
+          <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
             <Button variant="primary" onClick={() => setIsSettingsOpen(false)}>
-              Зберегти
+              Зберегти налаштування
             </Button>
           </div>
         </div>

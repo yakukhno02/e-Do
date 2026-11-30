@@ -156,7 +156,7 @@ export const RoomsPage: React.FC = () => {
             )}
           </div>
 
-          <form onSubmit={handleJoin} className="space-y-3">
+          <form onSubmit={handleJoin} noValidate className="space-y-3">
             <Input
               placeholder="НАПР. A7X9K2"
               maxLength={6}
@@ -275,7 +275,7 @@ export const RoomsPage: React.FC = () => {
         onClose={() => setIsCreateModalOpen(false)}
         title="Створення спільної кімнати"
       >
-        <form onSubmit={handleCreateRoom} className="space-y-4">
+        <form onSubmit={handleCreateRoom} noValidate className="space-y-4">
           {createError && <Alert type="error" message={createError} />}
 
           <Input
